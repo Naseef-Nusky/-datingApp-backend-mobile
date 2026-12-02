@@ -16,6 +16,7 @@ import settingsRoutes from '../settings.js';
 import vipRoutes from '../vip.js';
 import translateRoutes from '../translate.js';
 import compatibilityRoutes from '../compatibility.js';
+import aiCompanionsMemberRoutes from '../aiCompanions.js';
 import stripeReturnRoutes from './stripeReturn.js';
 
 /**
@@ -65,6 +66,7 @@ export default function createMobileApiRouter(io) {
   router.use('/vip', vipRoutes);
   router.use('/translate', translateRoutes);
   router.use('/compatibility', compatibilityRoutes);
+  router.use('/ai-companions', aiCompanionsMemberRoutes);
 
   return router;
 }

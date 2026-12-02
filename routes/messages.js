@@ -17,6 +17,7 @@ import { sendEmail as sendSmtpEmail, sendAddedToContactsEmail } from '../utils/e
 import { sendEmail as sendGridEmail, getMessageNotificationTemplate } from '../utils/sendgridService.js';
 import { notifyNewMessage } from '../utils/notificationService.js';
 import { getCreditSettings, getEmailSendCost, getMingleCost } from '../utils/creditSettings.js';
+import { checkCanSendChat } from '../utils/callAccess.js';
 import { updateUserSpendAndVip } from '../utils/vip.js';
 import { checkFreeToFreeRestriction } from '../utils/userCompliance.js';
 import { isDummyUserEmail } from '../utils/dummyUser.js';
@@ -282,7 +283,20 @@ router.post('/', protect, async (req, res) => {
     const isStreamerSender = req.user.userType === 'streamer' || req.user.userType === 'talent';
 
     if (isChargeableChat && !isStreamerSender) {
-      const costPerMessage = await getChatMessageCost();
+      // AI companions: allow chat without active subscription (credits still charged when cost > 0)
+      const access = await checkCanSendChat(req.user.id, { receiverId });
+      if (!access.allowed) {
+        const status = access.code === 'SUBSCRIPTION_REQUIRED' ? 403 : 400;
+        return res.status(status).json({
+          message: access.message,
+          code: access.code,
+          required: access.required ?? access.costPerMessage,
+          balance: access.balance,
+          costPerMessage: access.costPerMessage,
+        });
+      }
+
+      const costPerMessage = access.costPerMessage ?? (await getChatMessageCost());
       if (costPerMessage > 0) {
         const user = await User.findByPk(req.user.id, { attributes: ['id', 'credits'] });
         if (!user) {
@@ -293,6 +307,7 @@ router.post('/', protect, async (req, res) => {
         if (currentCredits < costPerMessage) {
           return res.status(400).json({
             message: 'Insufficient credits',
+            code: 'INSUFFICIENT_CREDITS',
             required: costPerMessage,
             balance: currentCredits,
           });
@@ -477,6 +492,27 @@ router.post('/', protect, async (req, res) => {
     });
 
     res.status(201).json(messageWithDetails);
+
+    // AI companion auto-reply (non-blocking)
+    try {
+      const { isActiveAiCompanion, handleMemberMessageToAiCompanion } = await import(
+        '../utils/aiCompanionService.js'
+      );
+      const aiReceiver = await isActiveAiCompanion(receiverId);
+      if (aiReceiver && req.user.userType === 'regular' && effectiveType === 'text') {
+        setImmediate(() => {
+          handleMemberMessageToAiCompanion({
+            companionId: receiverId,
+            memberId: req.user.id,
+            memberMessage: content || '',
+            chatId: chat?.id || null,
+            io: req.io,
+          }).catch((err) => console.error('[AI Companion] reply error:', err.message));
+        });
+      }
+    } catch (aiHookErr) {
+      console.error('[AI Companion] hook error:', aiHookErr.message);
+    }
   } catch (error) {
     console.error('Send message error:', error);
     res.status(500).json({ message: 'Server error' });

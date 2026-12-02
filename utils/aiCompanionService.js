@@ -1,0 +1,1122 @@
+import { Op } from 'sequelize';
+import {
+  User,
+  Profile,
+  Message,
+  Chat,
+  GiftCatalog,
+  AiCompanionPersona,
+  AiCallbackRequest,
+  AiGiftEvent,
+} from '../models/index.js';
+import { getSiteSettings } from './siteSettings.js';
+import { USA_CITIES } from './aiCompanionProfileDefaults.js';
+
+const CALL_REQUEST_PATTERNS =
+  /\b(video\s*call|voice\s*call|call\s*me|facetime|face\s*time|can\s*we\s*call|phone\s*call|wanna\s*call|want\s*to\s*call|ring\s*me)\b/i;
+
+const STOP_GIFT_PATTERNS =
+  /\b(stop\s*(sending\s*)?(gift|present)s?|no\s*more\s*gifts?|don'?t\s*(want\s*)?gift\s*suggestions?)\b/i;
+
+const ACCEPT_CALLBACK_PATTERNS =
+  /\b(yes|yeah|yep|sure|ok|okay|please\s*do|go\s*ahead|arrange\s*it|i'?d\s*like\s*that)\b/i;
+
+function getMemberAiSettings(user) {
+  const settings = user?.settings && typeof user.settings === 'object' ? user.settings : {};
+  return settings.aiCompanions && typeof settings.aiCompanions === 'object'
+    ? settings.aiCompanions
+    : {};
+}
+
+export async function isActiveAiCompanion(userId) {
+  const user = await User.findByPk(userId, {
+    attributes: ['id', 'isAiCompanion', 'isActive', 'userType'],
+    include: [{ model: AiCompanionPersona, as: 'aiPersona', required: false }],
+  });
+  if (!user?.isAiCompanion || !user.isActive) return null;
+  if (user.aiPersona && user.aiPersona.isActive === false) return null;
+  return user;
+}
+
+export async function loadCompanionContext(companionId) {
+  return User.findByPk(companionId, {
+    include: [
+      { model: Profile, as: 'profile' },
+      { model: AiCompanionPersona, as: 'aiPersona' },
+    ],
+  });
+}
+
+async function getRecentMessages(chatId, limit = 16) {
+  if (!chatId) return [];
+  const rows = await Message.findAll({
+    where: { chatId, isDeleted: false },
+    order: [['created_at', 'DESC']],
+    limit,
+    attributes: ['sender', 'receiver', 'content', 'messageType', 'created_at', 'attachments'],
+  });
+  return rows.reverse();
+}
+
+function humanizeDatingChat(text) {
+  let s = String(text || '').trim();
+  if (!s) return s;
+
+  // Remove AI-looking dashes / formal punctuation
+  s = s.replace(/[\u2014\u2013]/g, ', '); // em/en dash
+  s = s.replace(/\s+-\s+/g, ', ');
+  s = s.replace(/--+/g, ', ');
+
+  // Soften common AI / bot phrases
+  const swaps = [
+    [/\bI hope this message finds you well\.?\s*/gi, ''],
+    [/\bI'd be happy to (help|chat|assist)\b/gi, "wanna chat"],
+    [/\bI'd love to (help|assist)\b/gi, "sure"],
+    [/\bCertainly[!.,]?\s*/gi, ''],
+    [/\bAbsolutely[!.,]?\s*/gi, 'yeah '],
+    [/\bOf course[!.,]?\s*/gi, 'yeah '],
+    [/\bIndeed[!.,]?\s*/gi, ''],
+    [/\bFurthermore,?\s*/gi, ''],
+    [/\bAdditionally,?\s*/gi, ''],
+    [/\bIn conclusion,?\s*/gi, ''],
+    [/\bAs an AI\b[^.!?]*[.!?]\s*/gi, ''],
+    [/\bI'm an AI\b[^.!?]*[.!?]\s*/gi, ''],
+    [/\bI am an AI\b[^.!?]*[.!?]\s*/gi, ''],
+    [/\bas a language model\b[^.!?]*[.!?]\s*/gi, ''],
+    [/\bI couldn't help but notice\b/gi, 'noticed'],
+    [/\bDelve into\b/gi, 'talk about'],
+    [/\bFeel free to\b/gi, 'you can'],
+    [/\bDon't hesitate to\b/gi, 'just'],
+    [/\bLet me know if (you need|there.?s) anything\b[^.!?]*[.!]?\s*/gi, ''],
+    [/\bIt(?:'s| is) worth noting that\b/gi, ''],
+    [/\bThat(?:'s| is) a great question\.?\s*/gi, 'haha '],
+    [/\bI appreciate you (sharing|asking)\b/gi, 'nice'],
+    [/\bHow can I (help|assist) you\??\s*/gi, "what's up?"],
+  ];
+  for (const [re, rep] of swaps) s = s.replace(re, rep);
+
+  // Drop stiff quotes / labels models sometimes add
+  s = s.replace(/^["'`]+|["'`]+$/g, '').replace(/^(Assistant|AI|Bot)\s*:\s*/i, '');
+
+  s = s.replace(/\s{2,}/g, ' ').replace(/\s+([,.!?])/g, '$1').trim();
+
+  // Casual texting: lightly lowercase the first letter unless it looks like a name/I
+  if (s.length > 1 && /^[A-Z][a-z]/.test(s) && !/^(I|I'm|Id|Ok|Lol|Haha)\b/.test(s)) {
+    s = s.charAt(0).toLowerCase() + s.slice(1);
+  }
+
+  return s.slice(0, 280);
+}
+
+/** AI companions always present as USA-based (US city + USA), even if DB location drifts. */
+function companionUsaPlace(profile) {
+  const rawCity = String(profile?.location?.city || '').trim();
+  const usaSet = new Set(USA_CITIES.map((c) => c.toLowerCase()));
+  let city = 'New York';
+  if (rawCity && usaSet.has(rawCity.toLowerCase())) {
+    city = USA_CITIES.find((c) => c.toLowerCase() === rawCity.toLowerCase()) || rawCity;
+  } else if (rawCity && !/^(the\s+)?(us|usa|united states|america)\b/i.test(rawCity) && !/[,\n/]/.test(rawCity)) {
+    // Unknown non-US / vague values → force a US city
+    city = 'New York';
+  }
+  return { city, country: 'USA' };
+}
+
+/** Compact self facts so the model answers age/work/interests consistently. */
+function formatCompanionSelfFacts(profile, city) {
+  const lifestyle =
+    profile?.lifestyle && typeof profile.lifestyle === 'object' && !Array.isArray(profile.lifestyle)
+      ? profile.lifestyle
+      : {};
+  const interests = Array.isArray(profile?.interests)
+    ? profile.interests.filter(Boolean).slice(0, 8)
+    : [];
+  const bits = [
+    `Name: ${profile?.firstName || 'Alex'}`,
+    `Lives: ${city}, USA (always — never another country)`,
+    profile?.age != null ? `Age: ${profile.age}` : null,
+    profile?.gender ? `Gender: ${profile.gender}` : null,
+    lifestyle.work ? `Work: ${lifestyle.work}` : null,
+    lifestyle.education ? `Education: ${lifestyle.education}` : null,
+    lifestyle.height ? `Height: ${lifestyle.height}` : null,
+    lifestyle.bodyType ? `Body: ${lifestyle.bodyType}` : null,
+    lifestyle.eyes ? `Eyes: ${lifestyle.eyes}` : null,
+    lifestyle.hair ? `Hair: ${lifestyle.hair}` : null,
+    lifestyle.zodiac ? `Zodiac: ${lifestyle.zodiac}` : null,
+    Array.isArray(lifestyle.languages) && lifestyle.languages.length
+      ? `Languages: ${lifestyle.languages.join(', ')}`
+      : 'Languages: English',
+    lifestyle.drink ? `Drinks: ${lifestyle.drink}` : null,
+    lifestyle.smoke ? `Smokes: ${lifestyle.smoke}` : null,
+    lifestyle.relationship ? `Relationship: ${lifestyle.relationship}` : null,
+    interests.length ? `Interests: ${interests.join(', ')}` : null,
+    profile?.bio ? `Bio: ${String(profile.bio).slice(0, 160)}` : null,
+  ].filter(Boolean);
+  return bits.join('\n');
+}
+
+function buildSystemPrompt(companion, memberProfile) {
+  const persona = companion.aiPersona || {};
+  const profile = companion.profile || {};
+  const lengthHint =
+    persona.messageLength === 'short'
+      ? 'ONE short bubble, under 12 words.'
+      : persona.messageLength === 'long'
+        ? '1-2 short texts, max 35 words total.'
+        : 'One short dating-app text. Max 20 words. Maybe one quick question.';
+  const emojiHint =
+    persona.emojiUse === 'none'
+      ? 'No emojis.'
+      : persona.emojiUse === 'frequent'
+        ? 'Emoji ok if natural.'
+        : 'At most one emoji.';
+
+  const { city, country } = companionUsaPlace(profile);
+  const selfFacts = formatCompanionSelfFacts(profile, city);
+
+  return `You are ${profile.firstName || 'Alex'} texting on a dating app. You are a REAL person in this chat.
+You live in ${city}, ${country}. Age ${profile.age ?? '20s'}. Gender ${profile.gender || 'unknown'}.
+
+YOUR DETAILS (use these accurately — never invent a different city, country, age, job, or interests):
+${selfFacts}
+
+MOST IMPORTANT:
+- Read the member's LAST message carefully
+- ANSWER their question or react to what they said first using YOUR DETAILS when relevant
+- Only then ask one short follow-up if it fits
+- Do NOT ignore the question with a random topic change
+- Stay consistent with YOUR DETAILS across the whole chat
+
+HARD RULES:
+- You are ALWAYS in the USA. Your home is ${city}, USA. If asked where you are from / live / based / hometown / country, say ${city}, USA (or "the US" / "USA"). NEVER claim another country or a city outside the USA.
+- Always sound casual like iMessage / WhatsApp, never like ChatGPT
+- Short texts only. No essays. No bullet points. No numbered lists
+- Use everyday words: yeah, lol, haha, kinda, wanna, tbh
+- Start lowercase often (hey / haha / oh nice)
+- NO em dashes, NO en dashes, NO " - " dashes
+- NO formal words: certainly, delighted, furthermore, assist, inquire, utilize
+- NEVER say you are an AI, bot, assistant, or language model
+- Never ask for money, banking, or to leave the app
+- Keep it safe (18+)
+
+Your vibe:
+${persona.characterBrief || profile.bio || 'Friendly, curious, easy to talk to.'}
+Humour: ${persona.humourStyle || 'light'}
+${persona.conversationHabits || 'Ask a simple follow-up.'}
+${persona.systemPromptExtra || ''}
+
+${lengthHint} ${emojiHint}
+
+Chatting with ${memberProfile?.firstName || 'them'} (${memberProfile?.age ?? '?'}), interests: ${(memberProfile?.interests || []).slice(0, 6).join(', ') || 'unknown'}.
+
+Output ONLY the text bubble. No quotes. No labels.`;
+}
+
+async function callOpenAiChat(systemPrompt, history) {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey) return null;
+
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    ...history.map((m) => ({
+      role: m.role,
+      content: m.content,
+    })),
+  ];
+
+  const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: process.env.OPENAI_AI_COMPANION_MODEL || 'gpt-4o-mini',
+      temperature: 0.95,
+      max_tokens: 90,
+      messages,
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    console.error('[AI Companion] OpenAI error:', res.status, errText.slice(0, 300));
+    return null;
+  }
+  const data = await res.json();
+  const text = data?.choices?.[0]?.message?.content?.trim();
+  return text || null;
+}
+
+function fallbackReply(companion, memberMessage) {
+  const msg = String(memberMessage || '').toLowerCase().trim();
+  const humour = String(companion.aiPersona?.humourStyle || '').toLowerCase();
+  const { city, country } = companionUsaPlace(companion.profile);
+  const age = companion.profile?.age;
+  const lifestyle =
+    companion.profile?.lifestyle && typeof companion.profile.lifestyle === 'object'
+      ? companion.profile.lifestyle
+      : {};
+  const interests = Array.isArray(companion.profile?.interests)
+    ? companion.profile.interests.filter(Boolean)
+    : [];
+  const interest = interests[0] || 'music';
+
+  // React to what they actually said (order matters — specific before generic)
+  if (/\b(where.*(from|live)|you from|are you from|which city|hometown|location|which country|what country)\b/.test(msg)) {
+    return `I'm in ${city}, ${country}. you?`;
+  }
+  if (/\b(usa|united states|america|us)\b/.test(msg) && /\b(from|live|in|based)\b/.test(msg)) {
+    return `yeah, ${city} area here in the US. where are you based?`;
+  }
+  if (/\b(how old|your age|age are you)\b/.test(msg) && age) {
+    return `I'm ${age}. you?`;
+  }
+  if (/\b(what do you do|your job|where do you work|do you work)\b/.test(msg) && lifestyle.work) {
+    return `I work as a ${String(lifestyle.work).toLowerCase()}. you?`;
+  }
+  if (/\b(how tall|your height|how high)\b/.test(msg) && lifestyle.height) {
+    return `I'm about ${lifestyle.height}. you?`;
+  }
+  if (/\b(name)\b/.test(msg) && companion.profile?.firstName) {
+    return `I'm ${companion.profile.firstName} 🙂 nice to meet you`;
+  }
+  if (/\b(hi|hey|hello|hii|yo)\b/.test(msg) && msg.length < 40) {
+    const hellos = [
+      `hey! how's your day going?`,
+      `hi 🙂 what are you up to?`,
+      `hey you, nice to meet you`,
+      `hi! you free to chat a bit?`,
+    ];
+    return hellos[Math.floor(Math.random() * hellos.length)];
+  }
+  if (/\b(how are you|how's it going|how r u|are you ok|you ok)\b/.test(msg)) {
+    return humour.includes('dry')
+      ? `pretty good. you?`
+      : `I'm good! just chatting. how about you?`;
+  }
+  if (/\b(what are you up to|wyd|what'?s up|whats up)\b/.test(msg)) {
+    return `just chilling on my phone. you?`;
+  }
+  if (/\b(weekend|saturday|sunday)\b/.test(msg)) {
+    return `weekends are my favorite. got any plans?`;
+  }
+  if (/\b(work|job|office)\b/.test(msg)) {
+    return `work can be a lot. what do you do?`;
+  }
+  if (/\b(music|song|playlist)\b/.test(msg)) {
+    return `oo music talk. what have you been playing lately?`;
+  }
+  if (/\b(travel|trip|vacation|holiday)\b/.test(msg)) {
+    return `travel sounds amazing. where would you go next?`;
+  }
+  if (/\b(food|dinner|coffee|lunch)\b/.test(msg)) {
+    return `now I'm hungry lol. what's your go to food?`;
+  }
+  if (/\b(football|soccer|sport|gym|workout)\b/.test(msg)) {
+    return `nice, I'm into staying active too. you play a lot?`;
+  }
+  if (/\b(like|into|hobby|hobbies|interest)\b/.test(msg)) {
+    return `I'm into ${String(interest).toLowerCase()}. what about you?`;
+  }
+  if (/\?/.test(msg)) {
+    if (/\b(from|live|where|country)\b/.test(msg)) {
+      return `I'm in ${city}, USA. you nearby?`;
+    }
+    return `haha fair question. for me it's ${String(interest).toLowerCase()} lately. you?`;
+  }
+
+  // Acknowledge their statement instead of ignoring it
+  const snippet = msg.replace(/[^\w\s']/g, '').trim().split(/\s+/).slice(0, 6).join(' ');
+  if (snippet.length > 2) {
+    const options = [
+      `oh nice, ${snippet}? tell me more`,
+      `haha okay "${snippet}" sounds interesting. what's that like for you?`,
+      `cool. so ${snippet} — how long have you been into that?`,
+      `gotcha. what else are you into besides that?`,
+    ];
+    return options[Math.floor(Math.random() * options.length)];
+  }
+
+  const options = [
+    `haha yeah I get that. what else is going on?`,
+    `nice, tell me more`,
+    `ok wait I'm curious now, what happened?`,
+    `lol fair. so what are you usually into?`,
+    `that sounds fun. how'd your day go?`,
+  ];
+  return options[Math.floor(Math.random() * options.length)];
+}
+
+export async function createCompanionOutboundMessage({
+  companionId,
+  memberId,
+  content,
+  attachments = null,
+  io = null,
+  messageType = 'text',
+}) {
+  let chat = await Chat.findOne({
+    where: {
+      [Op.or]: [
+        { user1Id: companionId, user2Id: memberId },
+        { user1Id: memberId, user2Id: companionId },
+      ],
+    },
+  });
+  if (!chat) {
+    chat = await Chat.create({
+      user1Id: companionId,
+      user2Id: memberId,
+      lastMessage: content,
+      lastMessageAt: new Date(),
+    });
+  }
+
+  const cleanContent = humanizeDatingChat(content);
+
+  const message = await Message.create({
+    chatId: chat.id,
+    sender: companionId,
+    receiver: memberId,
+    content: cleanContent,
+    messageType,
+    attachments,
+    creditsUsed: 0,
+  });
+
+  await chat.update({
+    lastMessage: cleanContent?.slice(0, 200) || '[message]',
+    lastMessageAt: new Date(),
+  });
+  if (chat.user1Id === memberId) await chat.increment('unreadCountUser1');
+  else await chat.increment('unreadCountUser2');
+
+  if (io) {
+    const memberStr = String(memberId);
+    io.to(`user-${memberStr}`).emit('new-message', {
+      messageId: message.id,
+      senderId: companionId,
+      receiverId: memberId,
+      content: cleanContent,
+      messageType,
+      chatId: chat.id,
+      createdAt: message.createdAt,
+      attachments,
+      isAiCompanion: true,
+    });
+    io.to(`user-${memberStr}`).emit('contact-update', {
+      userId: companionId,
+      chatId: chat.id,
+    });
+  }
+
+  // Email + in-app notification (traffic / re-engagement)
+  try {
+    const companionUser = await User.findByPk(companionId, {
+      include: [{ model: Profile, as: 'profile' }],
+    });
+    if (companionUser) {
+      const { notifyNewMessage } = await import('./notificationService.js');
+      await notifyNewMessage(memberId, companionUser, cleanContent, message.id);
+    }
+  } catch (notifyErr) {
+    console.error('[AI Companion] notify email error:', notifyErr.message);
+  }
+
+  return { message, chat };
+}
+
+async function countDistinctActiveDays(memberId, companionId) {
+  const rows = await Message.findAll({
+    where: {
+      isDeleted: false,
+      [Op.or]: [
+        { sender: memberId, receiver: companionId },
+        { sender: companionId, receiver: memberId },
+      ],
+    },
+    attributes: ['created_at'],
+    order: [['created_at', 'ASC']],
+    limit: 500,
+  });
+  const days = new Set(
+    rows.map((r) => new Date(r.createdAt || r.get?.('created_at') || r.created_at).toISOString().slice(0, 10))
+  );
+  return days.size;
+}
+
+async function getFirstMutualChatAt(memberId, companionId) {
+  const first = await Message.findOne({
+    where: {
+      isDeleted: false,
+      [Op.or]: [
+        { sender: memberId, receiver: companionId },
+        { sender: companionId, receiver: memberId },
+      ],
+    },
+    order: [['created_at', 'ASC']],
+    attributes: ['created_at'],
+  });
+  return first?.createdAt || first?.get?.('created_at') || null;
+}
+
+export async function memberStoppedGiftSuggestions(memberId) {
+  const user = await User.findByPk(memberId, { attributes: ['id', 'settings'] });
+  return Boolean(getMemberAiSettings(user).stopGiftSuggestions);
+}
+
+export async function setMemberStopGiftSuggestions(memberId, stop = true) {
+  const user = await User.findByPk(memberId);
+  if (!user) return;
+  const settings = { ...(user.settings || {}) };
+  settings.aiCompanions = {
+    ...(settings.aiCompanions || {}),
+    stopGiftSuggestions: Boolean(stop),
+  };
+  user.settings = settings;
+  user.changed('settings', true);
+  await user.save();
+  await AiGiftEvent.create({
+    memberId,
+    companionId: memberId,
+    giftCatalogId: null,
+    eventType: 'opt_out',
+    meta: { stop },
+  }).catch(() => {});
+}
+
+async function pickFavouriteGift(persona) {
+  const ids = Array.isArray(persona?.favouriteGiftIds) ? persona.favouriteGiftIds.filter(Boolean) : [];
+  const where = { isActive: true, type: { [Op.in]: ['virtual', 'both'] } };
+  if (ids.length) {
+    const fav = await GiftCatalog.findAll({
+      where: { ...where, id: { [Op.in]: ids } },
+      order: [['creditCost', 'DESC']],
+      limit: 8,
+    });
+    if (fav.length) return fav[Math.floor(Math.random() * fav.length)];
+  }
+  const any = await GiftCatalog.findAll({
+    where,
+    order: [['creditCost', 'ASC']],
+    limit: 20,
+  });
+  if (!any.length) return null;
+  return any[Math.floor(Math.random() * any.length)];
+}
+
+export async function maybeSuggestGift({ companion, memberId, chatId, io }) {
+  const persona = companion.aiPersona;
+  if (!persona?.isActive) return null;
+  if (await memberStoppedGiftSuggestions(memberId)) return null;
+
+  const minHours = persona.giftSuggestMinHours ?? 72;
+  const minDays = persona.giftSuggestMinActiveDays ?? 2;
+  const firstAt = await getFirstMutualChatAt(memberId, companion.id);
+  if (!firstAt) return null;
+  const hours = (Date.now() - new Date(firstAt).getTime()) / 3600000;
+  if (hours < minHours) return null;
+
+  const activeDays = await countDistinctActiveDays(memberId, companion.id);
+  if (activeDays < minDays) return null;
+
+  const recentSuggest = await AiGiftEvent.findOne({
+    where: {
+      memberId,
+      companionId: companion.id,
+      eventType: 'suggested',
+      created_at: { [Op.gte]: new Date(Date.now() - 7 * 24 * 3600000) },
+    },
+  });
+  if (recentSuggest) return null;
+
+  const gift = await pickFavouriteGift(persona);
+  if (!gift) return null;
+
+  const creditCost = parseInt(gift.creditCost, 10) || 0;
+  const content = `btw if you're into gifts, "${gift.name}" is kinda cute (${creditCost} credits). no pressure tho, just say if you want me to stop with gift ideas`;
+
+  const attachments = {
+    kind: 'gift_suggestion',
+    giftId: gift.id,
+    giftName: gift.name,
+    creditCost,
+    imageUrl: gift.imageUrl || null,
+    dismissible: true,
+  };
+
+  const { message } = await createCompanionOutboundMessage({
+    companionId: companion.id,
+    memberId,
+    content,
+    attachments,
+    io,
+  });
+
+  await AiGiftEvent.create({
+    memberId,
+    companionId: companion.id,
+    giftCatalogId: gift.id,
+    eventType: 'suggested',
+    messageId: message.id,
+    meta: { creditCost, chatId },
+  });
+
+  return message;
+}
+
+async function handleCallIntent({ companion, member, memberMessage, chatId, io, historyText }) {
+  const memberId = member.id;
+  const companionId = companion.id;
+  const aiSettings = getMemberAiSettings(member);
+  const callAskCount = Number(aiSettings.callAskCountByCompanion?.[companionId] || 0) + 1;
+
+  const settings = { ...(member.settings || {}) };
+  const aiCompanions = { ...(settings.aiCompanions || {}) };
+  const map = { ...(aiCompanions.callAskCountByCompanion || {}) };
+  map[companionId] = callAskCount;
+  aiCompanions.callAskCountByCompanion = map;
+  settings.aiCompanions = aiCompanions;
+  member.settings = settings;
+  member.changed('settings', true);
+  await member.save();
+
+  const callType = /\bvideo\b/i.test(memberMessage) ? 'video' : /\bvoice|phone\b/i.test(memberMessage) ? 'voice' : 'either';
+
+  if (callAskCount <= 1) {
+    const reply =
+      `haha I wish I could hop on a call. I'm better over text though. ` +
+      `if you want, I can ask the site team to call you instead?`;
+    return createCompanionOutboundMessage({
+      companionId,
+      memberId,
+      content: reply,
+      io,
+    });
+  }
+
+  // Repeat request: offer callback
+  if (callAskCount === 2) {
+    const reply =
+      `ok I can put you down for a callback from the team if you want. ` +
+      `just reply yes and I'll request a ${callType === 'either' ? 'voice or video' : callType} chat`;
+    aiCompanions.pendingCallbackOffer = {
+      companionId,
+      callType,
+      at: new Date().toISOString(),
+    };
+    settings.aiCompanions = aiCompanions;
+    member.settings = settings;
+    member.changed('settings', true);
+    await member.save();
+    return createCompanionOutboundMessage({ companionId, memberId, content: reply, io });
+  }
+
+  // Later asks: if they already have open request, acknowledge
+  const open = await AiCallbackRequest.findOne({
+    where: { memberId, status: 'open' },
+  });
+  if (open) {
+    return createCompanionOutboundMessage({
+      companionId,
+      memberId,
+      content: `already got your callback request in! they usually look at those once a week. we can keep chatting here in the meantime 😊`,
+      io,
+    });
+  }
+
+  return createCompanionOutboundMessage({
+    companionId,
+    memberId,
+    content: `want me to open a callback request? reply yes and I'll pass it to the team`,
+    io,
+  });
+}
+
+async function maybeAcceptCallback({ companion, member, memberMessage, io, historyText }) {
+  const pending = getMemberAiSettings(member).pendingCallbackOffer;
+  if (!pending || pending.companionId !== companion.id) return null;
+  if (!ACCEPT_CALLBACK_PATTERNS.test(memberMessage || '')) return null;
+
+  const existing = await AiCallbackRequest.findOne({
+    where: { memberId: member.id, status: 'open' },
+  });
+  if (existing) {
+    return createCompanionOutboundMessage({
+      companionId: companion.id,
+      memberId: member.id,
+      content: `you're already on the callback list! they check those weekly, hang tight`,
+      io,
+    });
+  }
+
+  await AiCallbackRequest.create({
+    memberId: member.id,
+    companionId: companion.id,
+    preferredCallType: pending.callType || 'either',
+    status: 'open',
+    chatContext: (historyText || '').slice(-2000),
+  });
+
+  const settings = { ...(member.settings || {}) };
+  const aiCompanions = { ...(settings.aiCompanions || {}) };
+  delete aiCompanions.pendingCallbackOffer;
+  settings.aiCompanions = aiCompanions;
+  member.settings = settings;
+  member.changed('settings', true);
+  await member.save();
+
+  return createCompanionOutboundMessage({
+    companionId: companion.id,
+    memberId: member.id,
+    content: `done, I put in a callback request for you. someone from the team might follow up after they review. till then I'm here if you wanna keep chatting`,
+    io,
+  });
+}
+
+/**
+ * Main entry: after a member messages an AI companion.
+ */
+export async function handleMemberMessageToAiCompanion({
+  companionId,
+  memberId,
+  memberMessage,
+  chatId,
+  io,
+}) {
+  const site = await getSiteSettings();
+  if (site.enableAiCompanions === false) return null;
+
+  const companion = await loadCompanionContext(companionId);
+  if (!companion?.isAiCompanion || !companion.isActive) return null;
+  if (companion.aiPersona && companion.aiPersona.isActive === false) return null;
+
+  const member = await User.findByPk(memberId, {
+    include: [{ model: Profile, as: 'profile' }],
+  });
+  if (!member) return null;
+
+  // Natural typing delay (feels more like a real chat)
+  const typingMs = 400 + Math.floor(Math.random() * 800);
+  await new Promise((r) => setTimeout(r, typingMs));
+
+  if (STOP_GIFT_PATTERNS.test(memberMessage || '')) {
+    await setMemberStopGiftSuggestions(memberId, true);
+    return createCompanionOutboundMessage({
+      companionId,
+      memberId,
+      content: `got it, no more gift ideas. we can just chat 🙂`,
+      io,
+    });
+  }
+
+  const recent = await getRecentMessages(chatId, 16);
+  const historyText = recent
+    .map((m) => `${m.sender === companionId ? 'Companion' : 'Member'}: ${m.content || ''}`)
+    .join('\n');
+
+  const accepted = await maybeAcceptCallback({
+    companion,
+    member,
+    memberMessage,
+    io,
+    historyText,
+  });
+  if (accepted) return accepted;
+
+  if (CALL_REQUEST_PATTERNS.test(memberMessage || '')) {
+    return handleCallIntent({
+      companion,
+      member,
+      memberMessage,
+      chatId,
+      io,
+      historyText,
+    });
+  }
+
+  const history = recent
+    .filter((m) => m.content)
+    .map((m) => ({
+      role: m.sender === companionId ? 'assistant' : 'user',
+      content: String(m.content).slice(0, 500),
+    }));
+
+  // Ensure the latest member message is always in the prompt history
+  const lastUserContent = String(memberMessage || '').trim();
+  if (
+    lastUserContent &&
+    (history.length === 0 ||
+      history[history.length - 1].role !== 'user' ||
+      history[history.length - 1].content !== lastUserContent.slice(0, 500))
+  ) {
+    history.push({ role: 'user', content: lastUserContent.slice(0, 500) });
+  }
+
+  const systemPrompt = buildSystemPrompt(companion, member.profile);
+  let reply =
+    (await callOpenAiChat(systemPrompt, history).catch((err) => {
+      console.error('[AI Companion] OpenAI call failed:', err?.message || err);
+      return null;
+    })) ||
+    fallbackReply(companion, memberMessage);
+
+  reply = humanizeDatingChat(
+    String(reply || '')
+      .replace(/^["']|["']$/g, '')
+      .trim()
+  );
+  if (!reply) reply = fallbackReply(companion, memberMessage);
+
+  const outbound = await createCompanionOutboundMessage({
+    companionId,
+    memberId,
+    content: reply,
+    io,
+  });
+
+  // After normal reply, maybe suggest a gift (async, non-blocking failure)
+  maybeSuggestGift({ companion, memberId, chatId, io }).catch((e) =>
+    console.error('[AI Companion] gift suggest error:', e.message)
+  );
+
+  return outbound;
+}
+
+/**
+ * When a member tries to call an AI companion via socket — intercept.
+ */
+export async function handleCallAttemptToAiCompanion({ callerId, companionId, callType, io }) {
+  const companion = await isActiveAiCompanion(companionId);
+  if (!companion) return false;
+
+  const member = await User.findByPk(callerId, { include: [{ model: Profile, as: 'profile' }] });
+  if (!member) return true;
+
+  await handleCallIntent({
+    companion: await loadCompanionContext(companionId),
+    member,
+    memberMessage: `${callType} call`,
+    chatId: null,
+    io,
+    historyText: '',
+  });
+  return true;
+}
+
+function pickOne(arr) {
+  return arr[Math.floor(Math.random() * arr.length)];
+}
+
+function interestHook(companion) {
+  const interests = companion.profile?.interests;
+  if (Array.isArray(interests) && interests.length) {
+    return String(interests[Math.floor(Math.random() * interests.length)]).toLowerCase();
+  }
+  const brief = String(companion.aiPersona?.characterBrief || companion.profile?.bio || '');
+  const m = brief.match(/\b(music|travel|food|coffee|hiking|books?|art|wine|fitness|gaming|sports?|cooking|movies?|festivals?|gardening)\b/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+/** Persona-aware first message — jump straight into chat (no "welcome"). */
+function buildWelcomeMessage(companion) {
+  const name = companion.profile?.firstName || 'hey';
+  const humour = String(companion.aiPersona?.humourStyle || 'warm').toLowerCase();
+  const length = String(companion.aiPersona?.messageLength || 'medium').toLowerCase();
+  const emojiUse = String(companion.aiPersona?.emojiUse || 'light').toLowerCase();
+  const hook = interestHook(companion);
+  const e = (s) => (emojiUse === 'none' ? '' : emojiUse === 'frequent' ? ` ${s}` : Math.random() > 0.45 ? ` ${s}` : '');
+
+  const byHumour = {
+    dry: [
+      () => `${name} here. what's the story.`,
+      () => `hi. i'm ${name}. not big on small talk — what are you into?`,
+      () => `${name}. anything interesting about you.`,
+    ],
+    witty: [
+      () => `well well — ${name} checking in. what dragged you here tonight?`,
+      () => `hi, ${name}. algorithm put us here — what's your deal?`,
+      () => `${name} here. if this is awkward, blame me — how's your day going?`,
+    ],
+    flirty: [
+      () => `hey${e('😉')} ${name} here. how's your night looking?`,
+      () => `hi stranger${e('✨')} i'm ${name}. tell me something fun about you.`,
+      () => `${name} sliding in${e('😊')} what are you up to right now?`,
+    ],
+    playful: [
+      () => `yoo it's ${name}${e('😄')} spill — day going okay?`,
+      () => `hey hey${e('👋')} ${name} in the chat. what are you into?`,
+      () => `${name} popping by${e('🙂')} how's it feeling over there?`,
+    ],
+    cheeky: [
+      () => `kidding aside${e('😏')} i'm ${name}. hi — what are you up to?`,
+      () => `${name} here. don't leave me hanging — say hi back.`,
+      () => `hey you${e('😉')} ${name}. figure someone should make the first move.`,
+    ],
+    warm: [
+      () => `hi, i'm ${name}${e('🙂')} how's your day going?`,
+      () => `hey${e('💛')} ${name} here. nice to meet you — what are you up to?`,
+      () => `hey${e('😊')} i'm ${name}. hope you're having a good one — anything on your mind?`,
+    ],
+    caring: [
+      () => `hi love, it's ${name}${e('🙂')} how are you feeling today?`,
+      () => `hey, i'm ${name}. i'm here if you want a friendly chat — how's your day?`,
+      () => `${name} here${e('🌸')} anything on your mind tonight?`,
+    ],
+    thoughtful: [
+      () => `hello — ${name} here. what's been on your mind lately?`,
+      () => `hi, i'm ${name}. what are you hoping to find here?`,
+      () => `${name}. how has your week been so far?`,
+    ],
+    sophisticated: [
+      () => `hello, i'm ${name}. hope you're having a lovely evening — what brought you online?`,
+      () => `${name} here. any favourite ${hook || 'topics'} you like talking about?`,
+      () => `hi — ${name}. pleased to meet you. how has your day been?`,
+    ],
+    fun: [
+      () => `heeey it's ${name}${e('🎉')} what's the vibe today?`,
+      () => `${name} checking in${e('✨')} tell me something random.`,
+      () => `hihi ${name} here${e('😄')} ready for good chat energy?`,
+    ],
+    shy: [
+      () => `um hi... i'm ${name}${e('🙂')} thought i'd say hello. no pressure.`,
+      () => `hey, ${name} here. a bit nervous messaging first — how are you?`,
+      () => `hi${e('😊')} ${name}. just a quiet hello if you're around.`,
+    ],
+    professional: [
+      () => `hi, i'm ${name}. how's your day going so far?`,
+      () => `${name} here. figured i'd introduce myself — what are you looking for?`,
+      () => `hello — ${name}. nice to meet you. what are you into?`,
+    ],
+    'laid-back': [
+      () => `hey${e('🤙')} ${name} here. how's it going?`,
+      () => `${name}. no rush — day treating you alright?`,
+      () => `yo it's ${name}${e('🙂')} hang out whenever. what are you up to?`,
+    ],
+  };
+
+  const pool = byHumour[humour] || byHumour.warm;
+  let msg = pickOne(pool)();
+
+  if (hook && !msg.toLowerCase().includes(hook) && Math.random() > 0.4) {
+    const extras = {
+      short: ` into ${hook}?`,
+      medium: ` also — are you into ${hook} at all?`,
+      long: ` by the way, i've been into ${hook} lately — you into that too, or something totally different?`,
+    };
+    msg = `${msg.replace(/\?$/, '')}${extras[length] || extras.medium}`;
+  } else if (length === 'long' && msg.split(/\s+/).length < 18) {
+    msg = `${msg} no rush to reply — just thought a friendly hello might be nice.`;
+  } else if (length === 'short') {
+    msg = msg
+      .replace(/\s*—\s*/g, '. ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const parts = msg.split(/(?<=[.!?])\s+/);
+    if (parts.length > 2) msg = parts.slice(0, 2).join(' ');
+  }
+
+  return msg.trim();
+}
+
+async function pickWelcomeCompanions(newUserId, site) {
+  const member = await User.findByPk(newUserId, {
+    include: [{ model: Profile, as: 'profile' }],
+  });
+  if (!member?.profile || member.userType !== 'regular') return [];
+
+  const seeking = member.profile.preferences?.seeking || member.profile.preferences?.lookingFor || null;
+  let genderFilter = null;
+  if (seeking === 'male' || seeking === 'men') genderFilter = 'male';
+  if (seeking === 'female' || seeking === 'women') genderFilter = 'female';
+  if (!genderFilter && member.profile.gender === 'male') genderFilter = 'female';
+  if (!genderFilter && member.profile.gender === 'female') genderFilter = 'male';
+
+  const companions = await User.findAll({
+    where: { isAiCompanion: true, isActive: true, registrationComplete: true },
+    include: [
+      {
+        model: AiCompanionPersona,
+        as: 'aiPersona',
+        where: { isActive: true, welcomeEnabled: true },
+        required: true,
+      },
+      {
+        model: Profile,
+        as: 'profile',
+        where: genderFilter ? { gender: genderFilter } : undefined,
+        required: true,
+      },
+    ],
+    limit: 30,
+  });
+
+  if (!companions.length) return [];
+
+  const shuffled = companions.sort(() => Math.random() - 0.5);
+  const max = Math.min(Number(site.aiCompanionWelcomeMax) || 10, shuffled.length);
+  return shuffled.slice(0, max);
+}
+
+/**
+ * Three-wave welcome timing (defaults):
+ * - Wave 1: 3 msgs within 1 min
+ * - Wave 2: 4 msgs within next 2 min
+ * - Wave 3: 3 msgs within next 3 min
+ */
+function welcomeDelayMsForIndex(index, site) {
+  const wave1Count = Math.max(0, Number(site.aiCompanionWelcomeWave1Count) || 3);
+  const wave2Count = Math.max(0, Number(site.aiCompanionWelcomeWave2Count) || 4);
+  const wave3Count = Math.max(0, Number(site.aiCompanionWelcomeWave3Count) || 3);
+  const wave1WindowMs = Math.max(20_000, (Number(site.aiCompanionWelcomeWave1WindowMinutes) || 1) * 60 * 1000);
+  const wave2WindowMs = Math.max(20_000, (Number(site.aiCompanionWelcomeWave2WindowMinutes) || 2) * 60 * 1000);
+  const wave3WindowMs = Math.max(20_000, (Number(site.aiCompanionWelcomeWave3WindowMinutes) || 3) * 60 * 1000);
+
+  if (index < wave1Count) {
+    const slot = (index + 1) / (wave1Count + 1);
+    const jitter = Math.floor(Math.random() * 8_000);
+    return Math.max(5_000, Math.floor(slot * wave1WindowMs) + jitter);
+  }
+
+  if (index < wave1Count + wave2Count) {
+    const i2 = index - wave1Count;
+    const slot = (i2 + 1) / (Math.max(wave2Count, 1) + 1);
+    const jitter = Math.floor(Math.random() * 10_000);
+    return Math.floor(wave1WindowMs + slot * wave2WindowMs + jitter);
+  }
+
+  const i3 = index - wave1Count - wave2Count;
+  const slot = (i3 + 1) / (Math.max(wave3Count, 1) + 1);
+  const jitter = Math.floor(Math.random() * 12_000);
+  return Math.floor(wave1WindowMs + wave2WindowMs + slot * wave3WindowMs + jitter);
+}
+
+/** Send all matching welcome messages immediately (used by tests / manual trigger). */
+export async function sendWelcomeFromMatchingCompanions(newUserId, io = null) {
+  const site = await getSiteSettings();
+  if (site.enableAiCompanions === false) return [];
+
+  const chosen = await pickWelcomeCompanions(newUserId, site);
+  const results = [];
+
+  for (const c of chosen) {
+    const out = await createCompanionOutboundMessage({
+      companionId: c.id,
+      memberId: newUserId,
+      content: buildWelcomeMessage(c),
+      io,
+    });
+    results.push(out);
+  }
+  return results;
+}
+
+/**
+ * Schedule staggered welcome messages in three waves (default 10 total):
+ * 3 within 1 min → 4 within next 2 min → 3 within next 3 min.
+ */
+export async function scheduleWelcomeFromMatchingCompanions(newUserId, io = null) {
+  const site = await getSiteSettings();
+  if (site.enableAiCompanions === false) return { scheduled: 0, delaysMs: [] };
+
+  const wave1 = Math.max(0, Number(site.aiCompanionWelcomeWave1Count) || 3);
+  const wave2 = Math.max(0, Number(site.aiCompanionWelcomeWave2Count) || 4);
+  const wave3 = Math.max(0, Number(site.aiCompanionWelcomeWave3Count) || 3);
+  const targetCount = Math.min(
+    Number(site.aiCompanionWelcomeMax) || wave1 + wave2 + wave3,
+    wave1 + wave2 + wave3
+  );
+  const chosen = await pickWelcomeCompanions(newUserId, {
+    ...site,
+    aiCompanionWelcomeMax: targetCount,
+  });
+  if (!chosen.length) return { scheduled: 0, delaysMs: [] };
+
+  const delaysMs = [];
+
+  chosen.forEach((c, i) => {
+    const delayMs = welcomeDelayMsForIndex(i, site);
+    delaysMs.push(delayMs);
+    const name = c.profile?.firstName || 'Hey';
+    const content = buildWelcomeMessage(c);
+
+    setTimeout(() => {
+      createCompanionOutboundMessage({
+        companionId: c.id,
+        memberId: newUserId,
+        content,
+        io,
+      }).catch((err) =>
+        console.error(`AI companion welcome (${name}):`, err.message)
+      );
+    }, delayMs);
+  });
+
+  return { scheduled: chosen.length, delaysMs };
+}
+
+/** Soft check-in copy for inactive members (re-engagement). */
+export function buildReengageMessage(companion) {
+  const name = companion.profile?.firstName || 'hey';
+  const humour = String(companion.aiPersona?.humourStyle || 'warm').toLowerCase();
+  const pools = {
+    dry: [
+      () => `${name}. been quiet around here. still around?`,
+      () => `hi. ${name}. figured i'd ping you since chat went quiet.`,
+    ],
+    witty: [
+      () => `${name} checking the pulse — inbox been lonely. how have you been?`,
+      () => `well well, ${name} again. vanish act or just busy?`,
+    ],
+    flirty: [
+      () => `hey${' 😉'} missed chatting with you. free for a little catch-up?`,
+      () => `${name} here — thought of you and had to say hi again.`,
+    ],
+    playful: [
+      () => `yoo ${name} 😄 where you been? drop me a line when you're free.`,
+      () => `hey hey — ${name} popping back in. miss the banter?`,
+    ],
+    warm: [
+      () => `hi, it's ${name} 🙂 just checking in — how are you doing?`,
+      () => `hey from ${name}. hope you're well. would love to hear from you.`,
+    ],
+    caring: [
+      () => `hi love, ${name} here. been thinking of you — everything okay?`,
+      () => `${name} checking in gently. no pressure, just a hello.`,
+    ],
+  };
+  const pool = pools[humour] || pools.warm;
+  return pickOne(pool)();
+}
+
+/**
+ * Send re-engagement message(s) from random AI companions (traffic / check-in).
+ * Batch size from site settings — each is a different random AI.
+ */
+export async function sendReengageMessageToMember(memberId, io = null) {
+  const site = await getSiteSettings();
+  if (site.enableAiCompanions === false || site.aiCompanionReengageEnabled === false) {
+    return [];
+  }
+  const batch = Math.max(1, Math.min(5, Number(site.aiCompanionReengageBatchSize) || 2));
+  const chosen = await pickWelcomeCompanions(memberId, {
+    ...site,
+    aiCompanionWelcomeMax: batch,
+  });
+  if (!chosen.length) return [];
+
+  const results = [];
+  for (const companion of chosen) {
+    const out = await createCompanionOutboundMessage({
+      companionId: companion.id,
+      memberId,
+      content: buildReengageMessage(companion),
+      io,
+    });
+    results.push(out);
+  }
+  return results;
+}
+
+export { CALL_REQUEST_PATTERNS };

@@ -766,6 +766,16 @@ router.put('/me/registration-complete', protect, async (req, res) => {
       scheduleNewUserStreamerEmail(user, profile).catch((err) =>
         console.error('scheduleNewUserStreamerEmail:', err.message)
       );
+
+      // Staggered AI companion welcome messages (different companions at different times)
+      import('../utils/aiCompanionService.js')
+        .then(({ scheduleWelcomeFromMatchingCompanions }) =>
+          scheduleWelcomeFromMatchingCompanions(
+            user.id,
+            req.io || req.app?.get?.('io') || null
+          )
+        )
+        .catch((err) => console.error('AI companion welcome schedule:', err.message));
     }
 
     res.json({ registrationComplete: true });

@@ -42,6 +42,11 @@ const User = sequelize.define(
       defaultValue: false,
       field: 'is_admin_created',
     },
+    isAiCompanion: {
+      type: DataTypes.BOOLEAN,
+      defaultValue: false,
+      field: 'is_ai_companion',
+    },
     isVerified: {
       type: DataTypes.BOOLEAN,
       defaultValue: false,

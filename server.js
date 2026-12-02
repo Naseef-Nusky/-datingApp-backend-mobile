@@ -47,6 +47,13 @@ import streamerRoutes from './routes/streamer.js';
 import userStatusRoutes from './routes/userStatus.js';
 import agoraRoutes from './routes/agora.js';
 import adminRoutes from './routes/admin.js';
+import adminAiCompanionsRoutes from './routes/adminAiCompanions.js';
+import aiCompanionsMemberRoutes from './routes/aiCompanions.js';
+import { ensureAiCompanionSchema } from './utils/ensureAiCompanionSchema.js';
+import {
+  handleCallAttemptToAiCompanion,
+  isActiveAiCompanion,
+} from './utils/aiCompanionService.js';
 import wishlistRoutes from './routes/wishlist.js';
 import settingsRoutes from './routes/settings.js';
 import vipRoutes from './routes/vip.js';
@@ -248,6 +255,8 @@ app.use('/api/streamer', streamerRoutes);
 app.use('/api/user', userStatusRoutes);
 app.use('/api/agora', agoraRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/admin/ai-companions', adminAiCompanionsRoutes);
+app.use('/api/ai-companions', aiCompanionsMemberRoutes);
 app.use('/api/wishlist', wishlistRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/vip', vipRoutes);
@@ -354,6 +363,28 @@ io.on('connection', (socket) => {
     if (!restriction.allowed) {
       socket.emit('call-request-error', { message: restriction.message });
       return;
+    }
+
+    // AI companions cannot take live calls — handle before subscription/credit gates
+    // so members with credits (but expired plan) don't get a misleading upgrade popup.
+    try {
+      const aiTarget = await isActiveAiCompanion(receiverId);
+      if (aiTarget) {
+        await handleCallAttemptToAiCompanion({
+          callerId,
+          companionId: receiverId,
+          callType: data.callType || 'voice',
+          io,
+        });
+        socket.emit('call-request-error', {
+          message:
+            'This is an AI companion. Live calls aren’t available — check your chat for their reply about a site-team callback.',
+          code: 'AI_COMPANION_NO_CALL',
+        });
+        return;
+      }
+    } catch (aiCallErr) {
+      console.error('[SERVER] AI companion call intercept error:', aiCallErr.message);
     }
 
     const callAccess = await checkCanStartCall(callerId, data.callType);
@@ -893,6 +924,13 @@ const startServer = async () => {
   try {
     // Connect to database and sync models
     await connectDB();
+
+    try {
+      await ensureAiCompanionSchema();
+      console.log('✅ AI companion schema ensured');
+    } catch (error) {
+      console.warn('⚠️ AI companion schema ensure:', error.message);
+    }
     
     // Start daily digest scheduler
     try {
@@ -907,6 +945,17 @@ const startServer = async () => {
       startNewUserStreamerEmailScheduler();
     } catch (error) {
       console.warn('⚠️ Could not start new-user streamer email scheduler:', error.message);
+    }
+
+    try {
+      const {
+        startAiCompanionReengageScheduler,
+        setAiCompanionReengageIo,
+      } = await import('./utils/aiCompanionReengageScheduler.js');
+      setAiCompanionReengageIo(io);
+      startAiCompanionReengageScheduler();
+    } catch (error) {
+      console.warn('⚠️ Could not start AI companion re-engage scheduler:', error.message);
     }
 
     // Close idle chat engagement sessions every 2 minutes

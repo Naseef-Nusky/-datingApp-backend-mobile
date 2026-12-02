@@ -32,6 +32,9 @@ import {
   CreditTransaction,
   Block,
   Compatibility,
+  AiCallbackRequest,
+  AiGiftEvent,
+  AiCompanionPersona,
 } from '../models/index.js';
 import { protect, admin, superadmin, notCrmStreamerStaff } from '../middleware/auth.js';
 import {
@@ -170,6 +173,16 @@ const purgeUserRelatedRecords = async (userId, transaction = null) => {
     where: { [Op.or]: [{ userLowId: userId }, { userHighId: userId }] },
     ...opts,
   });
+  // AI companion related rows (member or companion side)
+  await AiGiftEvent.destroy({
+    where: { [Op.or]: [{ memberId: userId }, { companionId: userId }] },
+    ...opts,
+  });
+  await AiCallbackRequest.destroy({
+    where: { [Op.or]: [{ memberId: userId }, { companionId: userId }] },
+    ...opts,
+  });
+  await AiCompanionPersona.destroy({ where: { userId }, ...opts });
   await Profile.destroy({ where: { userId }, ...opts });
 };
 
@@ -182,6 +195,14 @@ const permanentlyDeleteDatingUser = async (user) => {
     const err = new Error('Cannot delete admin or CRM staff users via this endpoint');
     err.statusCode = 400;
     throw err;
+  }
+
+  // Cancel Stripe billing before hard-delete so the member is not charged after removal.
+  try {
+    const { cancelUserSubscription } = await import('../utils/cancelUserSubscription.js');
+    await cancelUserSubscription(user, { keepCredits: true });
+  } catch (err) {
+    console.error('permanentlyDeleteDatingUser subscription cancel:', err?.message || err);
   }
 
   await sequelize.transaction(async (t) => {
@@ -588,6 +609,11 @@ router.get('/users', protect, admin, async (req, res) => {
             : { [Op.notIn]: ['superadmin', 'admin', 'moderator', 'viewer', 'crm_streamer'] },
       });
 
+      // AI companions are managed under AI Companions — keep them out of Streamers
+      if (type === 'streamers') {
+        andParts.push({ isAiCompanion: { [Op.or]: [false, null] } });
+      }
+
       const skipDummy =
         excludeDummy !== '0' && excludeDummy !== 'false' && (type === 'real' || type === 'all' || !type);
       if (skipDummy) {
@@ -688,7 +714,7 @@ router.get('/users', protect, admin, async (req, res) => {
         profileInclude,
       ],
       attributes: [
-        'id', 'email', 'userType', 'isActive', 'isVerified', 'isAdminCreated', 'registrationComplete',
+        'id', 'email', 'userType', 'isActive', 'isVerified', 'isAdminCreated', 'isAiCompanion', 'registrationComplete',
         'createdAt', 'updatedAt', 'lastLogin', 'credits',
         'totalCreditsSpent', 'lastCreditSpentAt', 'vipActive', 'vipExpiresAt', 'subscriptionPlan',
         'subscriptionExpires', 'subscriptionCancelledAt', 'subscriptionEndsAt', 'monthlyCreditRefill',
@@ -1439,6 +1465,12 @@ router.delete('/users/:id', protect, admin, async (req, res) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
+    if (user.isAiCompanion) {
+      return res.status(400).json({
+        message: 'AI companions cannot be deleted from CRM. Deactivate them instead.',
+      });
+    }
+
     await permanentlyDeleteDatingUser(user);
 
     res.json({
@@ -1469,6 +1501,9 @@ router.delete('/users', protect, superadmin, async (req, res) => {
             ? 'regular'
             : { [Op.notIn]: ['superadmin', 'admin', 'moderator', 'viewer', 'crm_streamer'] },
     };
+    if (type === 'streamers') {
+      where.isAiCompanion = { [Op.or]: [false, null] };
+    }
 
     const users = await User.findAll({
       where,
@@ -1807,19 +1842,33 @@ const isCrmCountableMessage = (message) => {
 
 const isCrmEligibleConversationUser = (user) => {
   if (!user || !CRM_DATING_USER_TYPES.includes(user.userType)) return false;
-  if (isDummyUserEmail(user.email)) return false;
-  if (user.registrationComplete === false) return false;
   const profile = user.profile;
   if (!profile || !String(profile.firstName || '').trim()) return false;
+  // AI companions are visible in CRM conversation watch
+  if (user.isAiCompanion) return true;
+  if (isDummyUserEmail(user.email)) return false;
+  if (user.registrationComplete === false) return false;
   return true;
 };
+
+const serializeCrmConversationUser = (u) =>
+  u
+    ? {
+        id: u.id,
+        email: u.email,
+        userType: u.userType,
+        isAiCompanion: !!u.isAiCompanion,
+        registrationComplete: u.registrationComplete,
+        profile: u.profile,
+      }
+    : null;
 
 // @route   GET /api/admin/conversations
 // @desc    List chats with real messages between completed dating profiles only
 // @access  Admin only
 router.get('/conversations', protect, admin, async (req, res) => {
   try {
-    const { type } = req.query; // optional: 'real', 'streamers', or omit for all
+    const { type, aiId } = req.query; // optional: 'real', 'streamers', 'ai', and optional ai companion id
 
     const candidateMessages = await Message.findAll({
       attributes: ['chatId', 'content', 'mediaUrl'],
@@ -1839,13 +1888,13 @@ router.get('/conversations', protect, admin, async (req, res) => {
         {
           model: User,
           as: 'user1Data',
-          attributes: ['id', 'email', 'userType', 'registrationComplete'],
+          attributes: ['id', 'email', 'userType', 'isAiCompanion', 'registrationComplete'],
           include: [{ model: Profile, as: 'profile', attributes: ['firstName', 'lastName', 'photos'] }],
         },
         {
           model: User,
           as: 'user2Data',
-          attributes: ['id', 'email', 'userType', 'registrationComplete'],
+          attributes: ['id', 'email', 'userType', 'isAiCompanion', 'registrationComplete'],
           include: [{ model: Profile, as: 'profile', attributes: ['firstName', 'lastName', 'photos'] }],
         },
       ],
@@ -1855,24 +1904,8 @@ router.get('/conversations', protect, admin, async (req, res) => {
       id: c.id,
       user1Id: c.user1Id,
       user2Id: c.user2Id,
-      user1: c.user1Data
-        ? {
-            id: c.user1Data.id,
-            email: c.user1Data.email,
-            userType: c.user1Data.userType,
-            registrationComplete: c.user1Data.registrationComplete,
-            profile: c.user1Data.profile,
-          }
-        : null,
-      user2: c.user2Data
-        ? {
-            id: c.user2Data.id,
-            email: c.user2Data.email,
-            userType: c.user2Data.userType,
-            registrationComplete: c.user2Data.registrationComplete,
-            profile: c.user2Data.profile,
-          }
-        : null,
+      user1: serializeCrmConversationUser(c.user1Data),
+      user2: serializeCrmConversationUser(c.user2Data),
       lastMessageAt: c.lastMessageAt,
       lastMessage: c.lastMessage,
       unreadCountUser1: c.unreadCountUser1,
@@ -1884,13 +1917,27 @@ router.get('/conversations', protect, admin, async (req, res) => {
     );
 
     if (type === 'real') {
-      list = list.filter((c) => c.user1?.userType === 'regular' && c.user2?.userType === 'regular');
+      list = list.filter(
+        (c) =>
+          c.user1?.userType === 'regular' &&
+          c.user2?.userType === 'regular' &&
+          !c.user1?.isAiCompanion &&
+          !c.user2?.isAiCompanion
+      );
     } else if (type === 'streamers') {
       list = list.filter(
         (c) =>
-          ['streamer', 'talent'].includes(c.user1?.userType) ||
-          ['streamer', 'talent'].includes(c.user2?.userType)
+          (!c.user1?.isAiCompanion &&
+            !c.user2?.isAiCompanion &&
+            (['streamer', 'talent'].includes(c.user1?.userType) ||
+              ['streamer', 'talent'].includes(c.user2?.userType)))
       );
+    } else if (type === 'ai') {
+      list = list.filter((c) => c.user1?.isAiCompanion || c.user2?.isAiCompanion);
+      if (aiId) {
+        const id = String(aiId);
+        list = list.filter((c) => String(c.user1Id) === id || String(c.user2Id) === id);
+      }
     }
 
     res.json({ conversations: list });
@@ -1908,16 +1955,16 @@ router.get('/conversations/:chatId/messages', protect, admin, async (req, res) =
     const { chatId } = req.params;
     const chat = await Chat.findByPk(chatId, {
       include: [
-        { model: User, as: 'user1Data', attributes: ['id', 'email', 'userType'], include: [{ model: Profile, as: 'profile', attributes: ['firstName', 'lastName', 'photos'] }] },
-        { model: User, as: 'user2Data', attributes: ['id', 'email', 'userType'], include: [{ model: Profile, as: 'profile', attributes: ['firstName', 'lastName', 'photos'] }] },
+        { model: User, as: 'user1Data', attributes: ['id', 'email', 'userType', 'isAiCompanion'], include: [{ model: Profile, as: 'profile', attributes: ['firstName', 'lastName', 'photos'] }] },
+        { model: User, as: 'user2Data', attributes: ['id', 'email', 'userType', 'isAiCompanion'], include: [{ model: Profile, as: 'profile', attributes: ['firstName', 'lastName', 'photos'] }] },
       ],
     });
     if (!chat) return res.status(404).json({ message: 'Conversation not found' });
     let messages = await Message.findAll({
       where: { chatId, isDeleted: false },
       include: [
-        { model: User, as: 'senderData', attributes: ['id', 'email', 'userType'], include: [{ model: Profile, as: 'profile', attributes: ['firstName', 'lastName'] }] },
-        { model: User, as: 'receiverData', attributes: ['id', 'email', 'userType'], include: [{ model: Profile, as: 'profile', attributes: ['firstName', 'lastName'] }] },
+        { model: User, as: 'senderData', attributes: ['id', 'email', 'userType', 'isAiCompanion'], include: [{ model: Profile, as: 'profile', attributes: ['firstName', 'lastName'] }] },
+        { model: User, as: 'receiverData', attributes: ['id', 'email', 'userType', 'isAiCompanion'], include: [{ model: Profile, as: 'profile', attributes: ['firstName', 'lastName'] }] },
       ],
       // Use raw DB column name because Message model uses created_at
       order: [['created_at', 'ASC']],
@@ -3215,7 +3262,11 @@ router.get('/streamer-engagement/sessions', protect, admin, async (req, res) => 
 router.get('/streamer-engagement/streamers', protect, admin, async (req, res) => {
   try {
     const streamers = await User.findAll({
-      where: { userType: { [Op.in]: ['streamer', 'talent'] }, isActive: true },
+      where: {
+        userType: { [Op.in]: ['streamer', 'talent'] },
+        isActive: true,
+        isAiCompanion: { [Op.or]: [false, null] },
+      },
       attributes: ['id', 'email', 'userType'],
       include: [
         {

@@ -13,6 +13,31 @@ export const DEFAULT_SITE_SETTINGS = {
   enableNewUserStreamerEmail: true,
   /** Minutes to wait before sending (default 2). */
   newUserStreamerEmailDelayMinutes: 60,
+  /** AI companion chatbot profiles (auto-reply, welcome, gift tips). */
+  enableAiCompanions: true,
+  /** Max AI companions that may welcome a new user (wave1 + wave2 + wave3). */
+  aiCompanionWelcomeMax: 10,
+  /** First wave: msgs within first window (default 3 within 1 min). */
+  aiCompanionWelcomeWave1Count: 3,
+  aiCompanionWelcomeWave1WindowMinutes: 1,
+  /** Second wave: msgs within next window (default 4 within next 2 min). */
+  aiCompanionWelcomeWave2Count: 4,
+  aiCompanionWelcomeWave2WindowMinutes: 2,
+  /** Third wave: msgs within next window (default 3 within next 3 min). */
+  aiCompanionWelcomeWave3Count: 3,
+  aiCompanionWelcomeWave3WindowMinutes: 3,
+  /** After signup, keep sending random AI chats for traffic (members 2+ days old). */
+  aiCompanionReengageEnabled: true,
+  /** Only target accounts at least this many days old (welcome wave owns day 0–1). */
+  aiCompanionReengageMinAccountDays: 2,
+  /** No member-sent chat in this many days → eligible for AI traffic msgs. */
+  aiCompanionReengageInactiveDays: 2,
+  /** Hours between AI traffic batches per member. */
+  aiCompanionReengageCooldownHours: 24,
+  /** Max members processed per cron tick. */
+  aiCompanionReengageMaxPerRun: 40,
+  /** How many different random AIs message each member per tick. */
+  aiCompanionReengageBatchSize: 2,
 };
 
 let cache = { value: null, at: 0 };

@@ -19,8 +19,45 @@ import {
   normalizeProfileImageBuffer,
 } from '../utils/imageUpload.js';
 import { isDummyUserEmail, excludeDummyUsersEmailWhere } from '../utils/dummyUser.js';
+import AiCompanionPersona from '../models/AiCompanionPersona.js';
 
 const router = express.Router();
+
+/** Normalize lifestyle JSON (string / snake_case) for clients. */
+function normalizeLifestyleObject(raw) {
+  let ls = raw;
+  if (typeof ls === 'string') {
+    try {
+      ls = JSON.parse(ls);
+    } catch {
+      ls = {};
+    }
+  }
+  if (!ls || typeof ls !== 'object' || Array.isArray(ls)) return {};
+  const languages = ls.languages || ls.language || [];
+  return {
+    ...ls,
+    zodiac: ls.zodiac || ls.zodiacSign || ls.zodiac_sign || undefined,
+    work: ls.work || ls.occupation || ls.job || undefined,
+    education: ls.education || undefined,
+    languages: Array.isArray(languages) ? languages : languages ? [String(languages)] : [],
+    relationship: ls.relationship || ls.relationshipStatus || ls.relationship_status || undefined,
+    haveKids: ls.haveKids ?? ls.have_kids ?? (typeof ls.kids === 'boolean' ? ls.kids : undefined),
+    smoke: ls.smoke || ls.smoking || undefined,
+    drink: ls.drink || ls.drinking || undefined,
+    height: ls.height || undefined,
+    bodyType: ls.bodyType || ls.body_type || undefined,
+    eyes: ls.eyes || ls.eyeColor || ls.eye_color || undefined,
+    hair: ls.hair || ls.hairColor || ls.hair_color || undefined,
+  };
+}
+
+function normalizePreferencesObject(raw) {
+  const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
+  if (!p.lookingFor && p.seeking) p.lookingFor = p.seeking;
+  if (!p.seeking && p.lookingFor) p.seeking = p.lookingFor;
+  return p;
+}
 
 // Pending profile viewers per profile owner: ownerId -> [ viewerId, ... ] (unique).
 // When length >= 4, send "See Who Viewed Your Profile!" email with those 4, then remove them.
@@ -445,7 +482,7 @@ router.get('/', protect, async (req, res) => {
       paginatedProfiles.map(async (profile) => {
         try {
           const user = await User.findByPk(profile.userId, {
-            attributes: ['id', 'email', 'userType', 'credits', 'isActive', 'isVerified', 'isFreeUser'],
+            attributes: ['id', 'email', 'userType', 'credits', 'isActive', 'isVerified', 'isFreeUser', 'isAiCompanion'],
           });
           const isDummyProfile = isDummyUserEmail(user?.email);
           
@@ -466,6 +503,7 @@ router.get('/', protect, async (req, res) => {
             wishlist: Array.isArray(profile.wishlist) ? profile.wishlist : [],
             isOnline: getRotatingOnlineState(profile.userId, !!profile.isOnline, isDummyProfile),
             todayStatus: profile.todayStatus || null,
+            isAiCompanion: Boolean(user?.isAiCompanion),
             user: user || null,
           };
         } catch (error) {
@@ -489,6 +527,7 @@ router.get('/', protect, async (req, res) => {
             // Keep the real profile online state untouched.
             isOnline: !!profile.isOnline,
             todayStatus: profile.todayStatus || null,
+            isAiCompanion: false,
             user: null,
           };
         }
@@ -544,7 +583,7 @@ router.get('/:id', protect, async (req, res) => {
 
     // Get user details
     const user = await User.findByPk(profile.userId, {
-      attributes: ['id', 'email', 'userType', 'credits', 'isActive', 'isVerified', 'isFreeUser'],
+      attributes: ['id', 'email', 'userType', 'credits', 'isActive', 'isVerified', 'isFreeUser', 'isAiCompanion'],
     });
 
     const isStreamerOrTalent =
@@ -637,6 +676,24 @@ router.get('/:id', protect, async (req, res) => {
       console.error('Profile view email error:', emailErr);
     }
 
+    let aiPersona = null;
+    if (user?.isAiCompanion) {
+      try {
+        const persona = await AiCompanionPersona.findOne({ where: { userId: profile.userId } });
+        if (persona) {
+          aiPersona = {
+            displayLabel: persona.displayLabel || null,
+            characterBrief: persona.characterBrief || null,
+            humourStyle: persona.humourStyle || null,
+            messageLength: persona.messageLength || null,
+            emojiUse: persona.emojiUse || null,
+          };
+        }
+      } catch (personaErr) {
+        console.error('Load AI persona for profile error:', personaErr.message);
+      }
+    }
+
     res.json({
       id: profile.id,
       userId: profile.userId,
@@ -649,12 +706,14 @@ router.get('/:id', protect, async (req, res) => {
       coverPhoto: profile.coverPhoto || null,
       location: profile.location || {},
       interests: Array.isArray(profile.interests) ? profile.interests : [],
-      lifestyle: profile.lifestyle || {},
-      preferences: profile.preferences || {},
+      lifestyle: normalizeLifestyleObject(profile.lifestyle || {}),
+      preferences: normalizePreferencesObject(profile.preferences || {}),
       wishlist: Array.isArray(profile.wishlist) ? profile.wishlist : [],
       isOnline: profileOnlineState,
       todayStatus: profile.todayStatus || null,
       profileViews: profile.profileViews || 0,
+      isAiCompanion: Boolean(user?.isAiCompanion),
+      aiPersona,
       user: user || null,
     });
   } catch (error) {

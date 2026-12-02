@@ -785,23 +785,8 @@ router.post('/cancel-subscription', protect, async (req, res) => {
   try {
     const user = await User.findByPk(req.user.id);
     if (!user) return res.status(404).json({ message: 'User not found' });
-    if (user.stripeSubscriptionId && stripe) {
-      try {
-        await stripe.subscriptions.cancel(user.stripeSubscriptionId);
-      } catch (err) {
-        console.error('Stripe cancel subscription error:', err.message);
-        // Still clear local state so user is not stuck
-      }
-    }
-    await user.update({
-      subscriptionPlan: 'free',
-      monthlyCreditRefill: 0,
-      subscriptionExpires: null,
-      subscriptionCancelledAt: new Date(),
-      subscriptionEndsAt: user.subscriptionExpires || null, // keep ending date for CRM
-      stripeSubscriptionId: null,
-      stripeCustomerId: null,
-    });
+    const { cancelUserSubscription } = await import('../utils/cancelUserSubscription.js');
+    await cancelUserSubscription(user, { keepCredits: true });
     res.json({ message: 'Subscription cancelled' });
   } catch (error) {
     console.error('Cancel subscription error:', error);
