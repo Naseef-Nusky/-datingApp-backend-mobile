@@ -178,7 +178,10 @@ router.get('/call-access', protect, async (req, res) => {
 // @access  Private
 router.get('/chat-access', protect, async (req, res) => {
   try {
-    const result = await checkCanSendChat(req.user.id);
+    // Pass receiverId so AI companion chats can waive the subscription gate
+    // (same waiver used by POST /api/messages when messaging an AI companion).
+    const receiverId = req.query.receiverId ? String(req.query.receiverId) : undefined;
+    const result = await checkCanSendChat(req.user.id, receiverId ? { receiverId } : {});
     res.json(result);
   } catch (error) {
     console.error('Chat access check error:', error);

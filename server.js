@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
@@ -380,6 +381,7 @@ io.on('connection', (socket) => {
           message:
             'This profile prefers to chat first. Check your messages — they replied there.',
           code: 'AI_COMPANION_NO_CALL',
+          receiverId,
         });
         return;
       }

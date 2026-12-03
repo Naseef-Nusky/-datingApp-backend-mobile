@@ -860,7 +860,7 @@ router.get('/conversations', protect, async (req, res) => {
           {
             model: User,
             as: 'user1Data',
-            attributes: ['id', 'email', 'userType'],
+            attributes: ['id', 'email', 'userType', 'isAiCompanion'],
             include: [{
               model: Profile,
               as: 'profile',
@@ -870,7 +870,7 @@ router.get('/conversations', protect, async (req, res) => {
           {
             model: User,
             as: 'user2Data',
-            attributes: ['id', 'email', 'userType'],
+            attributes: ['id', 'email', 'userType', 'isAiCompanion'],
             include: [{
               model: Profile,
               as: 'profile',
@@ -911,6 +911,8 @@ router.get('/conversations', protect, async (req, res) => {
             user: {
               id: otherUser.id,
               email: otherUser.email,
+              isAiCompanion: Boolean(otherUser.isAiCompanion),
+              userType: otherUser.userType,
               profile: otherUser.profile,
             },
             otherUserRole: otherUser.userType,
@@ -948,7 +950,7 @@ router.get('/conversations', protect, async (req, res) => {
         {
           model: User,
           as: 'senderData',
-          attributes: ['id', 'email', 'userType'],
+          attributes: ['id', 'email', 'userType', 'isAiCompanion'],
           include: [{
             model: Profile,
             as: 'profile',
@@ -958,7 +960,7 @@ router.get('/conversations', protect, async (req, res) => {
         {
           model: User,
           as: 'receiverData',
-          attributes: ['id', 'email', 'userType'],
+          attributes: ['id', 'email', 'userType', 'isAiCompanion'],
           include: [{
             model: Profile,
             as: 'profile',
@@ -992,6 +994,8 @@ router.get('/conversations', protect, async (req, res) => {
           user: {
             id: otherUser.id,
             email: otherUser.email,
+            isAiCompanion: Boolean(otherUser.isAiCompanion),
+            userType: otherUser.userType,
             profile: otherUser.profile,
           },
           lastMessage: message,
@@ -1871,7 +1875,10 @@ router.post('/upload', protect, upload.single('file'), async (req, res) => {
     });
   } catch (error) {
     console.error('Upload message file error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    res.status(500).json({
+      message: error.message || 'Failed to upload file',
+      error: error.message,
+    });
   }
 });
 

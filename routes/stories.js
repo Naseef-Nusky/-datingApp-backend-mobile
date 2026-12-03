@@ -63,7 +63,10 @@ router.post('/', protect, upload.single('media'), async (req, res) => {
     });
   } catch (error) {
     console.error('Upload story error:', error);
-    res.status(500).json({ message: 'Server error', error: error.message });
+    res.status(500).json({
+      message: error.message || 'Failed to upload story',
+      error: error.message,
+    });
   }
 });
 
